@@ -1,2 +1,21 @@
 # sts3409-aceh-climate-mle
-STS3409 GA1 - Interactive MLE dashboard for Aceh climate
+STS3409 Group Assignment 1. - Interactive MLE dashboard for Aceh climate
+# Aceh Climate: Interactive MLE Dashboard
+
+**Live app:** (paste your shinyapps.io link here)
+
+## Data
+NASA NEX-GDDP-CMIP6 (ACCESS-CM2), variables: tas, pr, sfcWind.
+See `docs/data_dictionary.md`.
+
+## Run locally
+```r
+install.packages(c("shiny", "ggplot2", "numDeriv", "plotly"))
+shiny::runApp()
+```
+
+## Team
+| Name                          | MATRIX NO       | Contribution                          |
+|MUHAMMAD IKHWAN BIN JALALUDDIN | 227577          | FIND DATA AND CREATE SHINY R DASHBOARD|
+|KRISHEN A/L SURESH             |                 |                                       |
+|MUHAMMAD ZHARIF BIN NUZUL AZAM |                 |                                       |
