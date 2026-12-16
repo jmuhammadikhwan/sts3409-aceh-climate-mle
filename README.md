@@ -15,7 +15,7 @@ shiny::runApp()
 ```
 
 ## Team
-| Name                          | MATRIX NO       | Contribution                          |
-|MUHAMMAD IKHWAN BIN JALALUDDIN | 227577          | FIND DATA AND CREATE SHINY R DASHBOARD|
-|KRISHEN A/L SURESH             |                 |                                       |
-|MUHAMMAD ZHARIF BIN NUZUL AZAM |                 |                                       |
+| Name                          | MATRIX NO       | Contribution                                    |
+|MUHAMMAD IKHWAN BIN JALALUDDIN | 227577          | FIND DATA AND CREATE SHINY R DASHBOARD & SLIDES |
+|KRISHEN A/L SURESH             | 227611          | REPORTS AND SLIDES                              |
+|MUHAMMAD ZHARIF BIN NUZUL AZAM | 228720          | REPORTS AND SLIDES                              |
