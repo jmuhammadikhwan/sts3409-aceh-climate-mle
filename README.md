@@ -2,7 +2,7 @@
 STS3409 Group Assignment 1. - Interactive MLE dashboard for Aceh climate
 # Aceh Climate: Interactive MLE Dashboard
 
-**Live app:** (paste your shinyapps.io link here)
+**Live app:** (https://group-l.shinyapps.io/aceh-mle-dashboard/)
 
 ## Data
 NASA NEX-GDDP-CMIP6 (ACCESS-CM2), variables: tas, pr, sfcWind.
