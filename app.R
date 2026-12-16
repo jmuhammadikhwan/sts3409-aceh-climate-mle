@@ -111,7 +111,13 @@ nll <- function(th, x, dist) {
   v <- dist$ld(x, th)
   if (anyNA(v) || any(!is.finite(v))) Inf else -sum(v)
 }
-
+# Hessian that survives parameters sitting near the edge of the support
+hess_safe <- function(f, theta) {
+  H <- tryCatch(numDeriv::hessian(f, theta), error = function(e) NULL)
+  if (is.null(H) || !all(is.finite(H)))
+    H <- numDeriv::hessian(f, theta, method.args = list(d = 1e-4, eps = 1e-6, r = 6))
+  H
+}
 fit_mle <- function(x, dist) {
   if (is.character(dist)) dist <- dist_registry[[dist]]
   x <- x[is.finite(x)]
@@ -122,7 +128,7 @@ fit_mle <- function(x, dist) {
   o <- optim(s0, f, method = "Nelder-Mead", control = list(reltol = 1e-13, maxit = 5000))
   o <- optim(o$par, f, method = "Nelder-Mead", control = list(reltol = 1e-13, maxit = 5000))
   theta <- setNames(o$par, dist$par)
-  J <- numDeriv::hessian(f, theta)
+  J <- hess_safe(f, theta)
   cov <- tryCatch(solve(J), error = function(e) matrix(NA_real_, length(theta), length(theta)))
   dimnames(J) <- dimnames(cov) <- list(dist$par, dist$par)
   ll <- -o$value
@@ -141,7 +147,7 @@ newton_score <- function(x, dist, start = NULL, maxit = 100, tol = 1e-9) {
   th <- if (is.null(start)) dist$start(x) else start
   trace <- list()
   for (i in seq_len(maxit)) {
-    g <- numDeriv::grad(ll, th); H <- numDeriv::hessian(ll, th)
+    g <- numDeriv::grad(ll, th); H <- hess_safe(ll, th)
     step <- tryCatch(solve(H, g), error = function(e) NULL)
     if (is.null(step)) break
     a <- 1; new <- th - step
@@ -157,7 +163,9 @@ newton_score <- function(x, dist, start = NULL, maxit = 100, tol = 1e-9) {
 # Profile likelihood of parameter k (warm-started outward from the MLE)
 profile_ll <- function(fit, k, n_grid = 60, span = 5, grid = NULL) {
   x <- fit$x; dist <- fit$dist; th_hat <- fit$theta
-  if (is.null(grid)) grid <- seq(th_hat[k] - span * fit$se[k], th_hat[k] + span * fit$se[k], length.out = n_grid)
+  se_k <- fit$se[k]
+  if (!is.finite(se_k) || se_k <= 0) se_k <- 0.1 * abs(th_hat[k]) + 1e-3
+  if (is.null(grid)) grid <- seq(th_hat[k] - span * se_k, th_hat[k] + span * se_k, length.out = n_grid)
   grid <- sort(unique(c(grid, th_hat[k])))
   prof <- rep(NA_real_, length(grid))
   i0 <- which(grid == th_hat[k])
@@ -199,7 +207,7 @@ wald_ci <- function(fit, level = 0.95) {
 
 wald_return_level <- function(fit, T, level = 0.95) {
   f <- function(p) qgev(1 - 1/T, p[1], p[2], p[3])
-  est <- f(fit$theta); g <- numDeriv::grad(f, fit$theta)
+  est <- unname(f(fit$theta)); g <- numDeriv::grad(f, fit$theta)
   se <- sqrt(drop(t(g) %*% fit$cov %*% g)); z <- qnorm(1 - (1 - level) / 2)
   c(estimate = est, se = se, lower = est - z * se, upper = est + z * se)
 }
@@ -211,6 +219,7 @@ profile_return_level <- function(x, T, level = 0.95, n_grid = 100, span = 8) {
 
 loglik_surface <- function(fit, i = 1, j = 2, n = 50, span = 4) {
   th <- fit$theta; se <- fit$se
+  bad <- !is.finite(se) | se <= 0; se[bad] <- 0.1 * abs(th[bad]) + 1e-3
   gi <- seq(th[i] - span * se[i], th[i] + span * se[i], length.out = n)
   gj <- seq(th[j] - span * se[j], th[j] + span * se[j], length.out = n)
   z <- outer(gi, gj, Vectorize(function(a, b) { t <- th; t[i] <- a; t[j] <- b; -nll(t, fit$x, fit$dist) }))
@@ -248,23 +257,36 @@ get_series <- function(daily, variable, months = 1:12, wet_threshold = NULL,
   as.numeric(tapply(d[[variable]], d$year, fun, na.rm = TRUE))
 }
 
-# Rank candidate distributions for the same sample by AIC
+# Left-truncate any family at c0 (conditional density given x >= c0)
+make_trunc <- function(dist, c0) list(
+  label = paste("Truncated", dist$label), par = dist$par,
+  ld = function(x, th) {
+    s <- 1 - dist$p(c0, th)
+    if (any(x < c0 - 1e-9) || !is.finite(s) || s <= 0) return(rep(-Inf, length(x)))
+    dist$ld(x, th) - log(s)
+  },
+  p = function(q, th) { F0 <- dist$p(c0, th); pmin(pmax((dist$p(q, th) - F0) / (1 - F0), 0), 1) },
+  q = function(p, th) { F0 <- dist$p(c0, th); dist$q(F0 + p * (1 - F0), th) },
+  start = dist$start)
+
+# Rank candidate distributions for the same sample by AIC (all truncated when a wet-day threshold is used)
 compare_fits <- function(x, wet = NULL) {
   one <- function(f) data.frame(Distribution = f$dist$label, Parameters = length(f$theta),
                                 LogLik = f$loglik, AIC = f$aic, BIC = f$bic, stringsAsFactors = FALSE)
+  trunc <- !is.null(wet) && isTRUE(wet > 0)
+  keys <- if (trunc) c("normal", "gamma", "weibull") else c("normal", "gamma", "weibull", "gev")
   out <- list()
-  for (k in c("normal", "gamma", "weibull", "gev")) {
+  for (k in keys) {
     if (k %in% c("gamma", "weibull") && any(x <= 0)) next
-    f <- tryCatch(fit_mle(x, k), error = function(e) NULL)
+    dd <- if (trunc) make_trunc(dist_registry[[k]], wet) else dist_registry[[k]]
+    f <- tryCatch(fit_mle(x, dd), error = function(e) NULL)
     if (!is.null(f)) out[[length(out) + 1]] <- one(f)
   }
-  if (!is.null(wet) && isTRUE(wet > 0)) {
-    f <- tryCatch(fit_mle(x, make_gamma_trunc(wet)), error = function(e) NULL)
-    if (!is.null(f)) out[[length(out) + 1]] <- one(f)
-  }
-  d <- do.call(rbind, out); d$dAIC <- d$AIC - min(d$AIC)
-  d[order(d$AIC), ]
+  if (!length(out)) return(NULL)
+  tab <- do.call(rbind, out); tab$dAIC <- tab$AIC - min(tab$AIC)
+  tab[order(tab$AIC), ]
 }
+
 
 # ============================ 3. LOOK AND FEEL ==========================
 PAL   <- c(tas = "#E4572E", pr = "#1F7AE0", wind = "#12A37F")
@@ -286,7 +308,8 @@ theme_dash <- function() {
 VAR_CHOICES   <- c("Temperature (\u00b0C)" = "tas", "Precipitation (mm/day)" = "pr", "Wind speed (m/s)" = "wind")
 VAR_LABELS    <- setNames(names(VAR_CHOICES), VAR_CHOICES)
 DIST_CHOICES  <- c("Normal" = "normal", "Gamma" = "gamma", "Gamma truncated at the wet-day threshold" = "gamma_trunc",
-                   "Weibull" = "weibull", "GEV (block extremes)" = "gev")
+                   "Weibull" = "weibull", "Weibull truncated at the wet-day threshold" = "weibull_trunc",
+                   "GEV (block extremes)" = "gev")
 BLOCK_CHOICES <- c("Daily values" = "daily", "Annual maxima" = "annual_max", "Annual minima" = "annual_min")
 
 CSS <- r"---(
@@ -341,6 +364,9 @@ FORMULAS <- list(
   gamma_trunc = paste0(
     "$$\\ell(\\alpha,\\beta)=\\sum_i\\log f(x_i;\\alpha,\\beta)-n\\log\\{1-F(c;\\alpha,\\beta)\\},\\quad x_i\\ge c$$",
     "<p>Here \\(c\\) is the wet-day threshold and \\(F\\) the Gamma CDF. The extra term corrects for the observations below \\(c\\) that were discarded. The score equations have no closed form and are solved numerically.</p>"),
+  weibull_trunc = paste0(
+    "$$\\ell(k,\\lambda)=\\sum_i\\log f(x_i;k,\\lambda)-n\\log\\{1-F(c;k,\\lambda)\\},\\quad x_i\\ge c$$",
+    "<p>The Weibull density \\(f\\) is conditioned on exceeding the wet-day threshold \\(c\\). Since \\(1-F(c)=e^{-(c/\\lambda)^k}\\), the extra term is \\(+n(c/\\lambda)^k\\). The score equations are solved numerically.</p>"),
   weibull = paste0(
     "$$\\ell(k,\\lambda)=n\\log k-nk\\log\\lambda+(k-1)\\sum_i\\log x_i-\\sum_i (x_i/\\lambda)^k$$",
     "$$\\frac{\\partial\\ell}{\\partial\\lambda}=0\\;\\Rightarrow\\;\\hat\\lambda=\\Big(\\tfrac1n\\sum_i x_i^{k}\\Big)^{1/k}$$",
@@ -358,8 +384,9 @@ justify_ui <- function(var, dist, block) {
   d <- switch(dist,
               normal = "The Normal is the natural model for symmetric, light-tailed data such as temperature within a season. It is the only family here with closed-form MLEs, which makes it a good check on the numerical engine.",
               gamma = "The Gamma is the traditional model for wet-day rainfall amounts (Thom, 1958). The shape parameter controls skewness and the mean is shape divided by rate.",
-              gamma_trunc = "Wet days are defined by a threshold, so values below it are not observed. The truncated Gamma conditions on being above the threshold, which keeps the estimates stable when the threshold changes.",
+              gamma_trunc = "Wet days are defined by a threshold, so values below it are not observed. The truncated Gamma conditions on being above the threshold, which removes the bias caused by the cutoff. If the estimates still drift as the threshold changes, the Gamma shape is not a perfect fit across light and heavy rain.",
               weibull = "The Weibull is the standard model in wind-resource assessment (Justus et al., 1978). A shape of 2 gives the Rayleigh special case.",
+              weibull_trunc = "The Weibull conditioned on exceeding the wet-day threshold. For wet-day rainfall in this dataset it fits better than the Gamma by AIC, although neither fits perfectly.",
               gev = "By the Fisher-Tippett-Gnedenko theorem, suitably normalised block maxima converge to the GEV family (Coles, 2001). A positive shape means a heavy upper tail, zero is the Gumbel case, and a negative shape means a bounded tail.")
   warn <- NULL
   if (dist %in% c("gamma", "weibull") && var == "tas")
@@ -395,7 +422,8 @@ contour_widget <- function(s, f, idx, level) {
                   contours = list(start = zmax - 15, end = zmax, size = 1.5), showscale = FALSE) |>
     plotly::add_trace(x = s$x, y = s$y, z = t(s$z), type = "contour", showscale = FALSE, inherit = FALSE,
                       contours = list(start = cut, end = cut, size = 1, coloring = "lines"),
-                      line = list(color = "#FF2D55", width = 3)) |>
+                      line = list(color = "#FF2D55", width = 3),
+                      colorscale = list(c(0, 1), c("#FF2D55", "#FF2D55"))) |>
     plotly::add_trace(x = unname(f$theta[idx[1]]), y = unname(f$theta[idx[2]]), type = "scatter",
                       mode = "markers", inherit = FALSE,
                       marker = list(color = "#FF2D55", size = 12, symbol = "x")) |>
@@ -425,7 +453,7 @@ ui <- fluidPage(
   div(class = "stripe"),
   sidebarLayout(
     sidebarPanel(width = 3,
-                 selectInput("var", "Climate variable", VAR_CHOICES),
+                 selectInput("var", "Climate variable", VAR_CHOICES, selected = "pr"),
                  radioButtons("block", "Sample to fit", BLOCK_CHOICES),
                  checkboxGroupInput("months", "Months included", choices = setNames(1:12, month.abb),
                                     selected = 1:12, inline = TRUE),
@@ -435,7 +463,7 @@ ui <- fluidPage(
                  helpText("Peak and lowest months are found from the monthly mean of the chosen variable (for rainfall: the wettest and driest season)."),
                  conditionalPanel("input.var == 'pr' && input.block == 'daily'",
                                   numericInput("wet", "Wet-day threshold (mm/day)", value = 1, min = 0, step = 0.1)),
-                 selectInput("dist", "Distribution", DIST_CHOICES),
+                 selectInput("dist", "Distribution", DIST_CHOICES, selected = "weibull_trunc"),
                  sliderInput("level", "Confidence level", min = 0.80, max = 0.99, value = 0.95, step = 0.01),
                  hr(),
                  helpText("Daily values are autocorrelated. A single season, or annual extremes, gets closer to the independence assumption behind standard MLE.")
@@ -465,8 +493,11 @@ ui <- fluidPage(
                                      column(6, div(class = "card", h4("Newton-Raphson on the score equation"), tableOutput("newton"),
                                                    helpText("The score norm shrinks to zero at the root of S(theta) = 0, which is the MLE.")))),
                                    div(class = "card", h4("Log-likelihood and score equations"), uiOutput("formula"), uiOutput("gev_warn")),
+                                   conditionalPanel("input.var == 'pr' && input.block == 'daily'",
+                                                    div(class = "card", h4("Does the fitted shape depend on the threshold?"), tableOutput("sens"),
+                                                        helpText("If the Gamma were exactly right, the shape would stay the same whatever the threshold. A steady drift means one Gamma shape does not describe both light and heavy rain."))),
                                    div(class = "card", h4("Which distribution fits this sample best?"), tableOutput("compare"),
-                                       helpText("Lower AIC is better, and dAIC is the gap to the best model. The truncated Gamma is a proper density above the threshold, while the other families ignore the cutoff."))
+                                       helpText("Lower AIC is better, and dAIC is the gap to the best model. For rainfall with a wet-day threshold, every family is fitted left-truncated at the threshold, so the values are comparable. A truncated Normal with a negative fitted mean behaves like a half-normal curve and has no physical meaning for rainfall, so do not choose it on AIC alone."))
                           ),
                           
                           tabPanel("3. Likelihood surface", br(),
@@ -539,7 +570,7 @@ ui <- fluidPage(
                                        p("Justus, C. G. et al. (1978). Methods for estimating wind speed frequency distributions. Journal of Applied Meteorology 17(3), 350-353."),
                                        p("Venzon, D. J. and Moolgavkar, S. H. (1988). A method for computing profile-likelihood-based confidence intervals. Applied Statistics 37(1), 87-94."),
                                        p("Dunn, P. K. and Smyth, G. K. (1996). Randomized quantile residuals. Journal of Computational and Graphical Statistics 5(3), 236-244.")),
-                                   div(class = "card", h4("Team"), p("STS3409 Computational Statistics, Group Assignment 1. Add your group name and members here."))
+                                   div(class = "card", h4("Team"), p("STS3409 Computational Statistics, Group Assignment 1. MUHAMMAD IKHWAN BIN JALALUDDIN 2. MUHAMMAD ZHARIF BIN NUZUL AZAM 3.KRISHEN A/L SURESH."))
                           )
               )
     )
@@ -562,17 +593,17 @@ server <- function(input, output, session) {
   x <- reactive(get_series(daily, input$var, months_sel(), wet_val(), input$block))
   
   dist_obj <- reactive({
-    if (input$dist == "gamma_trunc") {
-      validate(need(input$var == "pr" && input$block == "daily", "The truncated Gamma applies to daily precipitation only."))
+    if (input$dist %in% c("gamma_trunc", "weibull_trunc")) {
+      validate(need(input$var == "pr" && input$block == "daily", "Truncated models apply to daily precipitation only."))
       validate(need(isTRUE(input$wet > 0), "Set a wet-day threshold above 0."))
-      make_gamma_trunc(input$wet)
+      if (input$dist == "gamma_trunc") make_gamma_trunc(input$wet) else make_trunc(dist_registry$weibull, input$wet)
     } else dist_registry[[input$dist]]
   })
   
   fit <- reactive({
     xx <- x(); d <- dist_obj()
     validate(need(length(xx) >= 10, "Fewer than 10 observations: widen the season or change the sample type."))
-    if (input$dist %in% c("gamma", "gamma_trunc", "weibull"))
+    if (input$dist %in% c("gamma", "gamma_trunc", "weibull", "weibull_trunc"))
       validate(need(all(xx > 0), "Gamma and Weibull need strictly positive data. For rainfall, set a wet-day threshold above 0."))
     tryCatch(fit_mle(xx, d),
              error = function(e) validate(need(FALSE, paste("Fit failed:", conditionMessage(e)))))
@@ -666,6 +697,16 @@ server <- function(input, output, session) {
       div(style = "color:#b30000;", strong("Note:"),
           "the GEV is the limit law for block maxima. Switch the sample to annual maxima or minima.")
   })
+  output$sens <- renderTable({
+    validate(need(input$var == "pr" && input$block == "daily", "Daily precipitation only."))
+    do.call(rbind, lapply(c(0.5, 1, 1.5, 2, 3, 5), function(c0) {
+      xx <- get_series(daily, "pr", months_sel(), c0, "daily")
+      f <- tryCatch(fit_mle(xx, make_gamma_trunc(c0)), error = function(e) NULL)
+      if (is.null(f)) return(NULL)
+      data.frame(Threshold = c0, n = f$n, Shape = unname(f$theta[1]), Rate = unname(f$theta[2]),
+                 Mean = unname(f$theta[1] / f$theta[2]))
+    }))
+  }, digits = 3)
   output$compare <- renderTable({
     xx <- x(); validate(need(length(xx) >= 10, "Not enough observations."))
     wet <- wet_val()
@@ -833,7 +874,7 @@ server <- function(input, output, session) {
       labs(x = "N(0,1) quantiles", y = "Residual quantiles") + theme_dash()
   })
   output$res_acf <- gg_render({
-    r <- qres(); a <- acf(r, lag.max = 30, plot = FALSE)
+    r <- qres(); a <- acf(r, lag.max = min(30, floor(length(r) / 3)), plot = FALSE)
     d <- data.frame(lag = as.numeric(a$lag)[-1], acf = as.numeric(a$acf)[-1]); ci <- 1.96 / sqrt(length(r))
     ggplot(d, aes(lag, acf)) + geom_col(fill = acc(), width = 0.6) +
       geom_hline(yintercept = c(-ci, ci), colour = FIT, linetype = "dashed") +
